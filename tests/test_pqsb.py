@@ -38,6 +38,53 @@ def spend_req(**kw):
     return m
 
 
+# Spec vectors of derivation v3 (PQSB tasks/2026-12-07-pqsb-derivation-v3.md, section 4), shared with Jade.
+# The mnemonic is Jade's TEST_MNEMONIC (jade/test_jade.py).
+JADE_MNEMONIC = ("fish inner face ginger orchard permit useful method fence kidney chuckle party favorite sunset draw "
+                 "limb science crane oval letter slot invite sadness banana")
+V3_VECTORS = [  # passphrase, network, level, index, test, root32, lock32, scalar_seed, key_seed
+    ("", "regtest", 80, 0, False,
+     "a7bfbf80f8c89e1c55c9b284a5578460faacebe15bcb07e9b95e2cc58ee08dfd", "9198ce336be9a42aefb6064c573ec32af5ed8e37e4f370d11095dcbf0d095503",
+     "ac0af6df97959ca28f755f81ee852299d8a8ee4a61eaa7a8b3952a1aeda3e73f", "123f721cc74e9ee0d53933ad59d17176787ce515a35a74baa0e67ee61ca24445"),
+    ("", "regtest", 64, 1, False,
+     "a7bfbf80f8c89e1c55c9b284a5578460faacebe15bcb07e9b95e2cc58ee08dfd", "cd4c59c79163086991d3c4eafa1fea62a6c89a794cee6ffdb8d380c0efec2756",
+     "98fc8cd15cb77d4e4226558f4bb778a6432153e3c977736cad3644b9b9442dcb", "2fda6ceb0dc04a0e513e7ce1bc311d505ccf9edbe7c56fd4f6eab2105f192bb5"),
+    ("", "regtest", 80, 0, True,
+     "a7bfbf80f8c89e1c55c9b284a5578460faacebe15bcb07e9b95e2cc58ee08dfd", "0576e6276cc81a569666e66aac5a59ae599f371f2151b9911a0fda5c109aeccd",
+     "ff8fce86cc09c678d3bddbd4962ecf7a2cff3df99c7f18b5a139b5ac11cfe3df", "e5708b6e90f1eb949b9d6f789bc7e008a9b7c3aa6b429b3f1972f00207b6a475"),
+    ("", "regtest", 95, 2147483647, False,
+     "a7bfbf80f8c89e1c55c9b284a5578460faacebe15bcb07e9b95e2cc58ee08dfd", "4168388515fd417ff7662a4167cf783e686468eb6a3e6dd4db14f5402e586271",
+     "196d16426d890ed7598eafc98321ca8a3f4c7f27802e837cd4cfbc7f07ed6967", "2658d12836b5da4d6c7e6da82398387cf54218c679a253badee5e633b30bb55c"),
+    ("pqsb-test", "regtest", 80, 0, False,
+     "509d015f44206065d7482f62e837273ffce05c9a8845ca5cb9d9b62084b53aa3", "e65d628120580edaa6e892dff4de951bfcba04aab63343f6ec5b2fb9174fb4ae",
+     "f467fb41915b3e27a08fc7afdfbeb11d058ead9370aeddbeddac88e27fd3c59e", "37320f2c8459207339fc6569c7b4887fdc347cabd4d2ffd5092a7380763314a0"),
+    ("", "main", 80, 0, False,
+     "a7bfbf80f8c89e1c55c9b284a5578460faacebe15bcb07e9b95e2cc58ee08dfd", "9a944f6903682fbd137a19ca5483352ef31d7caef2bae1cec1957ea39b71c473",
+     "b5ec1c81f249e02638e1ac8c9659c64f60e2002542921e299dc500545ff053c0", "6a9ced9c1f8e66a74ac974dc378cc2a508083050a5d628a195f2d5b7b9fb5d0e"),
+]
+
+
+@pytest.mark.parametrize("pp,network,level,index,test,root32,lock32,scalar_seed,key_seed", V3_VECTORS)
+def test_derivation_v3_spec_vectors(pp, network, level, index, test, root32, lock32, scalar_seed, key_seed):
+    seed = Seed(JADE_MNEMONIC.split(), passphrase=pp).seed_bytes
+    p = D.Params(network, level, index, test)
+    assert [x.hex() for x in D.lock_roots(seed, p)] == [root32, lock32]
+    assert [x.hex() for x in D.lock_seeds(seed, p)] == [scalar_seed, key_seed]
+    lock = D.Lock.from_seed(seed, p)
+    assert lock.scalar_seed.hex() == scalar_seed and lock.key == D.key_from_seed(bytes.fromhex(key_seed))
+
+
+def test_derivation_v3_ignores_bip32():
+    """No BIP 32 key is on the path: the lock seeds are HMACs of the BIP 39 seed alone."""
+    import hashlib, hmac
+    p = D.Params("regtest", 64, 0)
+    root32 = hmac.new(b"pqsb-segwit/v3/root", SEED, hashlib.sha512).digest()[:32]
+    lock32 = hmac.new(root32, b"pqsb-segwit/v3/lock" + bytes([1]) + (64).to_bytes(4, "big") + (0).to_bytes(4, "big"),
+                      hashlib.sha256).digest()
+    assert D.lock_roots(SEED, p) == (root32, lock32)
+    assert D.LABEL_SCALARS == b"pqsb-segwit/v3/scalars" and D.LABEL_KEY == b"pqsb-segwit/v3/key"
+
+
 class TestDerivation:
     def test_deterministic_and_separated(self):
         p = D.Params("regtest", 64, 0)

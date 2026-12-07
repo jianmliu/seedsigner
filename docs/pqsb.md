@@ -12,27 +12,43 @@ limit, so nothing can be added to it. Here that key belongs to the device, and t
 * **Compromised host:** stopped by the device's signature, given only for outputs the user approves on the screen.
 
 The spend needs a search, and the search needs the lock's secrets. So the device releases them for a spend the user
-approved; the spend publishes them on chain anyway. The coin still moves only with the device's signature.
+approved. The spend itself opens only 8 or 9 of the scalars (plus 4 or 6 markers), but the released seed gives all 79
+or 88. So once the user confirms the release, that lock is left with only its ordinary signature, whether or not the
+spend reaches the chain: a host with the seed and a quantum computer could spend it. Each lock is for one use, as PQSB
+itself requires (`qsb2/p2wsh_pins.py`; "One use" in the PQSB repository's `docs/security.md`). The coin still moves
+only with the device's signature.
 
 The device keeps **no state**. Every secret is derived from the seed and (network, level, lock index), and the script is
 rebuilt from them for each request. A host cannot make it sign for another script.
 
-## Derivation (version 2)
+## Derivation (version 3)
 
 ```
-root32      = BIP 32 private key at m/83696968'/9000'/<net>'/<level code>'/<lock index>'
+seed        = the 64-byte BIP 39 seed (mnemonic and passphrase through PBKDF2), what BIP 32 starts from
+root32      = HMAC-SHA512(key "pqsb-segwit/v3/root", seed)[:32]
+lock32      = HMAC-SHA256(root32, "pqsb-segwit/v3/lock" || net (1) || level code (4, big-endian) || lock index (4, BE))
               net: 0 mainnet, 1 test networks; level code: level (+1000 for regtest test limits)
-scalar_seed = HMAC-SHA256(root32, "pqsb-segwit/v2/scalars")    the host gets this for a confirmed spend
-key_seed    = HMAC-SHA256(root32, "pqsb-segwit/v2/key")        never leaves the device
+scalar_seed = HMAC-SHA256(lock32, "pqsb-segwit/v3/scalars")    the host gets this for a confirmed spend
+key_seed    = HMAC-SHA256(lock32, "pqsb-segwit/v3/key")        never leaves the device
 ```
 
-`scalars_from_seed(scalar_seed)` draws, from the stream HMAC-SHA512(scalar_seed, label || counter):
+The specification, shared with the Jade port, is the PQSB repository's `tasks/2026-12-07-pqsb-derivation-v3.md`; its
+test vectors are in `tests/test_pqsb.py`.
+
+**Why not BIP 32 (version 2).** Version 2 took root32 from the hardened BIP 32 path
+`m/83696968'/9000'/<net>'/<level code>'/<lock index>'`. Hardening stops a child key from giving its parent, not a
+parent key from giving its children. A root extended public key holds the master public key and the chain code; a
+quantum computer that solves the master key then derives every child, hardened or not. Wallets export such keys, so
+version 2 put every lock's secrets one discrete logarithm away. Version 3 has no elliptic-curve key on the path, so no
+exported public key leads to it. Every lock (address, public key, fingerprint) differs from version 2's.
+
+`scalars_from_seed(scalar_seed)` draws, from the stream HMAC-SHA512(scalar_seed, "pqsb-segwit/v3/scalars" || counter):
 
 1. the order of the cells;
 2. the N scalars, one per cell of L < s ≤ (q − 1)/2, neighbours more than 2L apart, each with over 2^200 values.
 
 These are the rules of `qsb2`'s `p2wsh.Lock.generate`. The ordinary key is 1 + a draw below q − 1 from key_seed's
-stream.
+stream (label "pqsb-segwit/v3/key").
 
 The two branches are independent. The scalar seed tells the host exactly what the scalars would (this lock's scalars)
 and nothing of the key, the seed or another lock, so a spend's secrets are 32 bytes. The derivation is one way: the
@@ -107,7 +123,7 @@ arguments are logged and kept in the back stack, and the secrets must be in neit
 | `src/seedsigner/pqsb/device.py` | derivation, messages and their checks, responses |
 | `src/seedsigner/views/pqsb_views.py` | the views |
 | `models/decode_qr.py`, `models/qr_type.py`, `models/encode_qr.py`, `views/scan_views.py` | `is_pqsb`/`get_pqsb_message`, `QRType.PQSB__TEXT` and its decoder, `UrBytesQrEncoder`, the scan route (+60 lines) |
-| `tests/test_pqsb.py`, `tests/test_flows_pqsb.py` | 26 unit tests, 9 flow tests |
+| `tests/test_pqsb.py`, `tests/test_flows_pqsb.py` | 33 unit tests, 9 flow tests |
 | `tests/screenshot_generator/generator.py` | a "PQSB Views" section |
 
 `tests/test_pqsb.py` also checks this code against `qsb2`, the PQSB repository's implementation, when that repository
@@ -132,5 +148,8 @@ and mines on regtest. See that folder's README.
 * Stateless signing means the screen is the only guard. The device signs whatever outputs the user approves at the
   sign step, so the user has to check the address there.
 * SegWit PQSB only; Legacy PQSB (bare script, legacy digest, ~11 kB of secrets) is not done.
+* The message format's version stays 2: derivation v3 changed no field. A host and a device must use the same
+  derivation; a version 2 host gets other locks from a version 3 device, and no check catches the mismatch before
+  funding. Locks funded under version 2 cannot be spent with this code.
 * The derivation and the message format are this prototype's own, not reviewed or standardized. The PQSB repository
   has no license file, so `seedsigner/pqsb` is a separate implementation, checked against `qsb2` by the tests.

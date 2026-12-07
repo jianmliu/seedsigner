@@ -1,13 +1,17 @@
 """The device side of SegWit PQSB: derivation, the request messages, their checks, and the signature.
 
-Derivation, version 2 (experimental, not a registered BIP 85 application):
-    root32      = BIP 32 private key at m/83696968'/9000'/<net>'/<level code>'/<lock index>'
+Derivation, version 3 (experimental; spec: PQSB tasks/2026-12-07-pqsb-derivation-v3.md):
+    seed        = the 64-byte BIP 39 seed (mnemonic + passphrase through PBKDF2), the bytes BIP 32 starts from
+    root32      = HMAC-SHA512("pqsb-segwit/v3/root", seed)[:32]
+    lock32      = HMAC-SHA256(root32, "pqsb-segwit/v3/lock" || net (1 byte) || level code (4 bytes BE) || index (4 BE))
                   net 0 for mainnet, 1 for the test networks; level code = level, + 1000 for regtest test limits
-    scalar_seed = HMAC-SHA256(root32, "pqsb-segwit/v2/scalars")      -- what the host gets for a confirmed spend
-    key_seed    = HMAC-SHA256(root32, "pqsb-segwit/v2/key")          -- never leaves the device
+    scalar_seed = HMAC-SHA256(lock32, "pqsb-segwit/v3/scalars")      -- what the host gets for a confirmed spend
+    key_seed    = HMAC-SHA256(lock32, "pqsb-segwit/v3/key")          -- never leaves the device
     scalars_from_seed(scalar_seed): a stream HMAC-SHA512(scalar_seed, label || counter) draws the cell order and the N
     scalars by the rules of qsb2's p2wsh.Lock.generate: one cell of L < s <= (q - 1) / 2 per scalar, neighbours more
     than 2L apart, over 2^200 values each. The ordinary key is 1 + (a draw below q - 1) from key_seed's stream.
+No elliptic-curve key lies on this path, unlike version 2's BIP 32 path: an extended public key the wallet exports
+(and a quantum attacker who solves its key) leads nowhere near a lock's secrets.
 The two branches are independent: the scalar seed gives the lock's scalars, as the scalars themselves would, and
 nothing of the key, the seed or another lock. So a spend's secrets are 32 bytes, one static QR.
 
@@ -27,17 +31,16 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
-from embit import bip32, ec
+from embit import ec
 from embit.networks import NETWORKS
 from embit.script import Script, address_to_scriptpubkey
 
 from . import script as S
 
-PURPOSE, APP = 83696968, 9000
-HARD = 0x80000000
 NETWORK_INDEX = {"main": 0, "test": 1, "signet": 1, "regtest": 1}
 PROTOCOL = 2
-LABEL_SCALARS, LABEL_KEY = b"pqsb-segwit/v2/scalars", b"pqsb-segwit/v2/key"
+LABEL_ROOT, LABEL_LOCK = b"pqsb-segwit/v3/root", b"pqsb-segwit/v3/lock"
+LABEL_SCALARS, LABEL_KEY = b"pqsb-segwit/v3/scalars", b"pqsb-segwit/v3/key"
 TYPES = ("lock-request", "lock", "spend-request", "secrets", "sign-request", "signature")
 MAX_INDEX = (1 << 31) - 1
 
@@ -86,15 +89,22 @@ class Params:
         if self.test and self.network != "regtest": raise PQSBError("test limits are for regtest only")
 
     @property
-    def path(self) -> str:
-        return f"m/{PURPOSE}h/{APP}h/{NETWORK_INDEX[self.network]}h/{self.level + (1000 if self.test else 0)}h/{self.index}h"
+    def level_code(self) -> int:
+        return self.level + (1000 if self.test else 0)
+
+
+def lock_roots(seed_bytes: bytes, p: Params) -> Tuple[bytes, bytes]:
+    """(root32, lock32): the wallet's PQSB root, straight from the BIP 39 seed, and the lock's own key."""
+    root32 = hmac.new(LABEL_ROOT, seed_bytes, hashlib.sha512).digest()[:32]
+    msg = LABEL_LOCK + bytes([NETWORK_INDEX[p.network]]) + p.level_code.to_bytes(4, "big") + p.index.to_bytes(4, "big")
+    return root32, hmac.new(root32, msg, hashlib.sha256).digest()
 
 
 def lock_seeds(seed_bytes: bytes, p: Params) -> Tuple[bytes, bytes]:
-    """(scalar_seed, key_seed) of a lock: two independent branches of its BIP 32 key."""
-    root32 = bip32.HDKey.from_seed(seed_bytes).derive(p.path).key.secret
-    return (hmac.new(root32, LABEL_SCALARS, hashlib.sha256).digest(),
-            hmac.new(root32, LABEL_KEY, hashlib.sha256).digest())
+    """(scalar_seed, key_seed) of a lock: two independent branches of its lock32."""
+    _, lock32 = lock_roots(seed_bytes, p)
+    return (hmac.new(lock32, LABEL_SCALARS, hashlib.sha256).digest(),
+            hmac.new(lock32, LABEL_KEY, hashlib.sha256).digest())
 
 
 def scalars_from_seed(scalar_seed: bytes, level: int, test: bool = False) -> List[int]:
