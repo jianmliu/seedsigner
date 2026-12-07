@@ -1,6 +1,6 @@
 """The device side of SegWit PQSB: derivation, the request messages, their checks, and the signature.
 
-Derivation, version 3 (experimental; spec: PQSB tasks/2026-12-07-pqsb-derivation-v3.md):
+Derivation, version 3 (experimental; spec: the Jade port's docs/pqsb.md, "Derivation (version 3)"):
     seed        = the 64-byte BIP 39 seed (mnemonic + passphrase through PBKDF2), the bytes BIP 32 starts from
     root32      = HMAC-SHA512("pqsb-segwit/v3/root", seed)[:32]
     lock32      = HMAC-SHA256(root32, "pqsb-segwit/v3/lock" || net (1 byte) || level code (4 bytes BE) || index (4 BE))

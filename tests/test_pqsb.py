@@ -38,7 +38,7 @@ def spend_req(**kw):
     return m
 
 
-# Spec vectors of derivation v3 (PQSB tasks/2026-12-07-pqsb-derivation-v3.md, section 4), shared with Jade.
+# Spec vectors of derivation v3 (the Jade port's docs/pqsb.md, "Derivation (version 3)"), shared with Jade.
 # The mnemonic is Jade's TEST_MNEMONIC (jade/test_jade.py).
 JADE_MNEMONIC = ("fish inner face ginger orchard permit useful method fence kidney chuckle party favorite sunset draw "
                  "limb science crane oval letter slot invite sadness banana")

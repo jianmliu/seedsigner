@@ -32,8 +32,8 @@ scalar_seed = HMAC-SHA256(lock32, "pqsb-segwit/v3/scalars")    the host gets thi
 key_seed    = HMAC-SHA256(lock32, "pqsb-segwit/v3/key")        never leaves the device
 ```
 
-The specification, shared with the Jade port, is the PQSB repository's `tasks/2026-12-07-pqsb-derivation-v3.md`; its
-test vectors are in `tests/test_pqsb.py`.
+The specification is shared with the Jade port: its `docs/pqsb.md`, section "Derivation (version 3)" (jianmliu/Jade,
+branch `pqsb`). Its six test vectors are also in `tests/test_pqsb.py`.
 
 **Why not BIP 32 (version 2).** Version 2 took root32 from the hardened BIP 32 path
 `m/83696968'/9000'/<net>'/<level code>'/<lock index>'`. Hardening stops a child key from giving its parent, not a
