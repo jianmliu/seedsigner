@@ -42,7 +42,7 @@ from seedsigner.models.seed import Seed
 from seedsigner.models.settings import Settings
 from seedsigner.models.settings_definition import SettingsConstants, SettingsDefinition
 from seedsigner.views import (MainMenuView, PowerOptionsView, RestartView, RemoveMicroSDWarningView, NotYetImplementedView, UnhandledExceptionView, 
-    psbt_views, seed_views, settings_views, tools_views, scan_views)
+    psbt_views, seed_views, settings_views, tools_views, scan_views, pqsb_views)
 from seedsigner.views.screensaver import OpeningSplashView
 from seedsigner.views.view import CameraConnectionErrorView, NetworkMismatchErrorView, OptionDisabledView, PowerOffView
 
@@ -185,6 +185,28 @@ class SeedExportXpubQR_ScreenBrightnessView(seed_views.SeedExportXpubQRDisplayVi
             qr_encoder=self.qr_encoder,  # initialized by SeedExportXpubQRDisplayView
         )
 
+
+
+def pqsb_screenshots() -> list:
+    """The PQSB views (experimental) for a mainnet level-80 lock of seed_12b (storage.seeds[1])."""
+    from embit import bip32, script as escript
+    from embit.networks import NETWORKS
+    k = bip32.HDKey.from_seed(seed_12b.seed_bytes).derive("m/84h/0h/0h/0/0")
+    to = escript.p2wpkh(k.key.get_public_key()).address(NETWORKS["main"])
+    base = dict(pqsb=1, network="main", level=80, index=0)
+    lock = dict(base, type="lock-request")
+    spend = dict(base, type="spend-request", outpoint="ab" * 32 + ":0", amount=1_000_000, outputs=[[997_000, to]])
+    sign = dict(spend, type="sign-request", version=2, locktime=500_123_456, sequence=0x80000003)
+    high = dict(spend, outputs=[[800_000, to]])
+    return [
+        ScreenshotConfig(pqsb_views.PQSBSelectSeedView, dict(msg=spend)),
+        ScreenshotConfig(pqsb_views.PQSBLockView, dict(msg=lock, seed_num=1)),
+        ScreenshotConfig(pqsb_views.PQSBOutputView, dict(msg=spend, seed_num=1)),
+        ScreenshotConfig(pqsb_views.PQSBFeeView, dict(msg=spend, seed_num=1)),
+        ScreenshotConfig(pqsb_views.PQSBReleaseWarningView, dict(msg=spend, seed_num=1)),
+        ScreenshotConfig(pqsb_views.PQSBFeeView, dict(msg=sign, seed_num=1), screenshot_name="PQSBFeeView_sign"),
+        ScreenshotConfig(pqsb_views.PQSBFeeView, dict(msg=high, seed_num=1), screenshot_name="PQSBFeeView_high_fee"),
+    ]
 
 
 def generate_screenshots(locale):
@@ -556,6 +578,7 @@ def generate_screenshots(locale):
                 #ScreenshotConfig(PSBTSignedQRDisplayViewScreenshotConfig),
                 ScreenshotConfig(psbt_views.PSBTSigningErrorView, mock_context_manager=mock_multisig_psbt_loaded),
             ],
+            "PQSB Views": pqsb_screenshots(),
             "Tools Views": [
                 ScreenshotConfig(tools_views.ToolsMenuView),
                 #ScreenshotConfig(ToolsImageEntropyLivePreviewView),

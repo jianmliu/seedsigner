@@ -310,6 +310,20 @@ class DecodeQR:
         return check
 
     @property
+    def is_pqsb(self) -> bool:
+        """A PQSB message (JSON with "pqsb": 1) in a UR bytes QR."""
+        if self.qr_type != QRType.BYTES__UR:
+            return False
+        from seedsigner.pqsb.device import is_pqsb
+        return is_pqsb(Bytes.from_cbor(self.decoder.result_message().cbor).data)
+
+
+    def get_pqsb_message(self) -> dict:
+        from seedsigner.pqsb.device import decode
+        return decode(Bytes.from_cbor(self.decoder.result_message().cbor).data)
+
+
+    @property
     def is_settings(self):
         return self.qr_type == QRType.SETTINGS
 

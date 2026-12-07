@@ -101,6 +101,10 @@ class ScanView(View):
                 data = self.decoder.get_settings_data()
                 return Destination(SettingsIngestSettingsQRView, view_args=dict(data=data))
             
+            elif self.decoder.is_pqsb:
+                from seedsigner.views.pqsb_views import PQSBSelectSeedView
+                return Destination(PQSBSelectSeedView, view_args=dict(msg=self.decoder.get_pqsb_message()), skip_current_view=True)
+
             elif self.decoder.is_wallet_descriptor:
                 # TODO: Move the descriptor's parsing and checks below into
                 # VerifyMultisigWalletDescriptorView, so that this branch only hands off

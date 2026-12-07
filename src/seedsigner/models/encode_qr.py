@@ -404,3 +404,15 @@ class UrPsbtQrEncoder(BaseFountainQrEncoder):
         super().__post_init__()
         qr_ur_bytes = UR("crypto-psbt", UR_PSBT(self.psbt.serialize()).to_cbor())
         self.ur2_encode = UREncoder(ur=qr_ur_bytes, max_fragment_len=self.qr_max_fragment_size)
+
+
+
+@dataclass
+class UrBytesQrEncoder(BaseFountainQrEncoder):
+    """Arbitrary bytes as a UR `bytes` animated QR (used for PQSB messages)."""
+    data: bytes = None
+
+    def __post_init__(self):
+        from urtypes.bytes import Bytes
+        super().__post_init__()
+        self.ur2_encode = UREncoder(ur=UR("bytes", Bytes(self.data).to_cbor()), max_fragment_len=self.qr_max_fragment_size)
