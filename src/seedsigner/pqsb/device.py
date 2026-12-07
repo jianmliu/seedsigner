@@ -1,20 +1,25 @@
 """The device side of SegWit PQSB: derivation, the request messages, their checks, and the signature.
 
-Derivation (experimental, not a registered BIP 85 application):
-    root32 = BIP 32 private key at m/83696968'/9000'/<net>'/<level code>'/<lock index>'
-             net 0 for mainnet, 1 for the test networks; level code = level, + 1000 for regtest test limits
-    a stream HMAC-SHA512(root32, "pqsb-segwit/v1" || counter) draws, in order, the cell order, the N scalars and the
-    ordinary key, by the rules of qsb2's p2wsh.Lock.generate: one cell of the range L < s <= (q - 1) / 2 per scalar,
-    neighbours more than 2L apart, over 2^200 values each.
+Derivation, version 2 (experimental, not a registered BIP 85 application):
+    root32      = BIP 32 private key at m/83696968'/9000'/<net>'/<level code>'/<lock index>'
+                  net 0 for mainnet, 1 for the test networks; level code = level, + 1000 for regtest test limits
+    scalar_seed = HMAC-SHA256(root32, "pqsb-segwit/v2/scalars")      -- what the host gets for a confirmed spend
+    key_seed    = HMAC-SHA256(root32, "pqsb-segwit/v2/key")          -- never leaves the device
+    scalars_from_seed(scalar_seed): a stream HMAC-SHA512(scalar_seed, label || counter) draws the cell order and the N
+    scalars by the rules of qsb2's p2wsh.Lock.generate: one cell of L < s <= (q - 1) / 2 per scalar, neighbours more
+    than 2L apart, over 2^200 values each. The ordinary key is 1 + (a draw below q - 1) from key_seed's stream.
+The two branches are independent: the scalar seed gives the lock's scalars, as the scalars themselves would, and
+nothing of the key, the seed or another lock. So a spend's secrets are 32 bytes, one static QR.
 
-Messages are JSON objects with "pqsb": 1 and a "type", carried as UR bytes QR codes; the secrets response alone is
-binary (see _encode_secrets), half the size of its JSON:
+Messages are JSON objects with "pqsb": 2 and a "type", carried as UR bytes QR codes, except the secrets response,
+a static QR of text "PQSB:" + base32 (see _encode_secrets):
     lock-request   {network, level, index, test}                                -> lock
     spend-request  {network, level, index, test, outpoint, amount, outputs}     -> secrets, after the user confirms
     sign-request   spend-request + {version, locktime, sequence}                -> signature, after the user confirms
 outputs: [[sats, address], ...]. amount: the sats of the lock's coin; a wrong amount only makes the signature invalid,
 since BIP 143 signs it.
 """
+import base64
 import hashlib
 import hmac
 import json
@@ -31,7 +36,8 @@ from . import script as S
 PURPOSE, APP = 83696968, 9000
 HARD = 0x80000000
 NETWORK_INDEX = {"main": 0, "test": 1, "signet": 1, "regtest": 1}
-LABEL = b"pqsb-segwit/v1"
+PROTOCOL = 2
+LABEL_SCALARS, LABEL_KEY = b"pqsb-segwit/v2/scalars", b"pqsb-segwit/v2/key"
 TYPES = ("lock-request", "lock", "spend-request", "secrets", "sign-request", "signature")
 MAX_INDEX = (1 << 31) - 1
 
@@ -84,35 +90,44 @@ class Params:
         return f"m/{PURPOSE}h/{APP}h/{NETWORK_INDEX[self.network]}h/{self.level + (1000 if self.test else 0)}h/{self.index}h"
 
 
-def derive(seed_bytes: bytes, p: Params) -> Tuple[List[int], int]:
-    """(the N scalars, the ordinary key) of a lock."""
-    root = bip32.HDKey.from_seed(seed_bytes).derive(p.path)
-    st = Stream(root.key.secret, LABEL)
-    lengths, n, _ = S.layout(p.level, p.test)
+def lock_seeds(seed_bytes: bytes, p: Params) -> Tuple[bytes, bytes]:
+    """(scalar_seed, key_seed) of a lock: two independent branches of its BIP 32 key."""
+    root32 = bip32.HDKey.from_seed(seed_bytes).derive(p.path).key.secret
+    return (hmac.new(root32, LABEL_SCALARS, hashlib.sha256).digest(),
+            hmac.new(root32, LABEL_KEY, hashlib.sha256).digest())
+
+
+def scalars_from_seed(scalar_seed: bytes, level: int, test: bool = False) -> List[int]:
+    """The N scalars of a lock from its scalar seed. The host runs this too, on the seed of a confirmed spend."""
+    st = Stream(scalar_seed, LABEL_SCALARS)
+    lengths, n, _ = S.layout(level, test)
     L = S.window(max(lengths))
     lo, hi = L + 1, (S.N - 1) // 2 - L
     width = (hi - lo + 1) // n
     spread = width - 2 * L - 1
     assert spread >= 1 << 200
     cells = list(range(n)); st.shuffle(cells)
-    scalars = [lo + c * width + st.below(spread) for c in cells]
-    key = 1 + st.below(S.N - 1)
-    return scalars, key
+    return [lo + c * width + st.below(spread) for c in cells]
+
+
+def key_from_seed(key_seed: bytes) -> int:
+    return 1 + Stream(key_seed, LABEL_KEY).below(S.N - 1)
 
 
 @dataclass
 class Lock:
     params: Params
-    scalars: List[int] = field(repr=False)
+    scalar_seed: bytes = field(repr=False)
     key: int = field(repr=False)
 
     @classmethod
     def from_seed(cls, seed_bytes: bytes, p: Params) -> "Lock":
-        scalars, key = derive(seed_bytes, p)
-        return cls(p, scalars, key)
+        scalar_seed, key_seed = lock_seeds(seed_bytes, p)
+        return cls(p, scalar_seed, key_from_seed(key_seed))
 
     def __post_init__(self):
         lengths, n, k = S.layout(self.params.level, self.params.test)
+        self.scalars = scalars_from_seed(self.scalar_seed, self.params.level, self.params.test)
         self.pub = ec.PrivateKey(self.key.to_bytes(32, "big")).get_public_key().sec()
         coms = [S.hash160(S.opening(s)) for s in self.scalars]
         self.script = S.script_of(coms, self.pub, lengths, k)
@@ -126,54 +141,57 @@ class Lock:
 
 
 # ---- messages
-# The secrets go in binary: they are most of what crosses the QR codes (79 or 88 scalars of 32 bytes), and hex in JSON
-# doubles them. Layout, big-endian:
-#   "PQSB" | version 1 | type "S" | network (0 main, 1 test, 2 signet, 3 regtest) | level | test (0/1)
-#   | lock index (4) | outpoint txid (32, as displayed) | vout (4) | N (1) | N scalars (32 each)
-MAGIC, BIN_VERSION, BIN_SECRETS = b"PQSB", 1, b"S"
+# The secrets response is a static QR of text: "PQSB:" + base32 (no padding) of, big-endian,
+#   version 2 | "S" | network (0 main, 1 test, 2 signet, 3 regtest) | level | test (0/1) | lock index (4)
+#   | outpoint txid (32, as displayed) | vout (4) | scalar seed (32)
+# 77 bytes, 129 characters, all in QR's alphanumeric set: one frame at any density.
+TEXT_PREFIX, BIN_SECRETS = "PQSB:", b"S"
 BIN_NETWORKS = ("main", "test", "signet", "regtest")
-_HEAD = 4 + 1 + 1 + 1 + 1 + 1 + 4 + 32 + 4 + 1
+_SECRETS_LEN = 1 + 1 + 1 + 1 + 1 + 4 + 32 + 4 + 32
 
 
 def _encode_secrets(msg: dict) -> bytes:
     txid, vout = msg["outpoint"].split(":")
-    hexes = msg["scalars"]
-    n = len(hexes) // 64
-    return (MAGIC + bytes([BIN_VERSION]) + BIN_SECRETS + bytes([BIN_NETWORKS.index(msg["network"]), msg["level"],
-            1 if msg.get("test") else 0]) + msg["index"].to_bytes(4, "big") + bytes.fromhex(txid)
-            + int(vout).to_bytes(4, "big") + bytes([n]) + bytes.fromhex(hexes))
+    raw = (bytes([PROTOCOL]) + BIN_SECRETS + bytes([BIN_NETWORKS.index(msg["network"]), msg["level"],
+           1 if msg.get("test") else 0]) + msg["index"].to_bytes(4, "big") + bytes.fromhex(txid)
+           + int(vout).to_bytes(4, "big") + bytes.fromhex(msg["scalar_seed"]))
+    return (TEXT_PREFIX + base64.b32encode(raw).decode().rstrip("=")).encode()
 
 
-def _decode_secrets(raw: bytes) -> dict:
-    if len(raw) < _HEAD or raw[4] != BIN_VERSION or raw[5:6] != BIN_SECRETS or raw[6] >= len(BIN_NETWORKS) or raw[8] > 1:
-        raise PQSBError("not a PQSB secrets message of version 1")
-    n = raw[_HEAD - 1]
-    if len(raw) != _HEAD + 32 * n:
-        raise PQSBError("a PQSB secrets message of the wrong length")
-    msg = dict(pqsb=1, type="secrets", network=BIN_NETWORKS[raw[6]], level=raw[7], test=bool(raw[8]),
-               index=int.from_bytes(raw[9:13], "big"),
-               outpoint=f"{raw[13:45].hex()}:{int.from_bytes(raw[45:49], 'big')}", scalars=raw[_HEAD:].hex())
-    p = _params(msg)                                          # a known network and level, a valid index
-    if n != S.layout(p.level, p.test)[1]: raise PQSBError("the secrets do not fit the level")
+def _decode_secrets(text: str) -> dict:
+    body = text[len(TEXT_PREFIX):]
+    try:
+        raw = base64.b32decode(body + "=" * (-len(body) % 8))
+    except (ValueError, base64.binascii.Error):
+        raise PQSBError("not a PQSB secrets message")
+    if len(raw) != _SECRETS_LEN or raw[0] != PROTOCOL or raw[1:2] != BIN_SECRETS or raw[2] >= len(BIN_NETWORKS) or raw[4] > 1:
+        raise PQSBError(f"not a PQSB secrets message of version {PROTOCOL}")
+    msg = dict(pqsb=PROTOCOL, type="secrets", network=BIN_NETWORKS[raw[2]], level=raw[3], test=bool(raw[4]),
+               index=int.from_bytes(raw[5:9], "big"), outpoint=f"{raw[9:41].hex()}:{int.from_bytes(raw[41:45], 'big')}",
+               scalar_seed=raw[45:77].hex())
+    _params(msg)                                               # a known network and level, a valid index
     return msg
 
 
 def encode(msg: dict) -> bytes:
-    """JSON, except a secrets message, which is binary (see above)."""
+    """JSON, except a secrets message, which is the text of a static QR (see above)."""
     if msg.get("type") == "secrets": return _encode_secrets(msg)
-    return json.dumps(dict(msg, pqsb=1), sort_keys=True, separators=(",", ":")).encode()
+    return json.dumps(dict(msg, pqsb=PROTOCOL), sort_keys=True, separators=(",", ":")).encode()
 
 
 def decode(raw) -> dict:
-    """A message, or PQSBError. Accepts bytes or str; a secrets message comes as bytes."""
-    if isinstance(raw, (bytes, bytearray)) and raw[:4] == MAGIC:
-        return _decode_secrets(bytes(raw))
+    """A message, or PQSBError. Accepts bytes or str."""
+    if isinstance(raw, (bytes, bytearray)):
+        try: raw = raw.decode()
+        except UnicodeDecodeError: raise PQSBError("not a PQSB message")
+    if raw.startswith(TEXT_PREFIX):
+        return _decode_secrets(raw)
     try:
-        msg = json.loads(raw.decode() if isinstance(raw, (bytes, bytearray)) else raw)
-    except (UnicodeDecodeError, ValueError):
+        msg = json.loads(raw)
+    except ValueError:
         raise PQSBError("not a PQSB message")
-    if not isinstance(msg, dict) or msg.get("pqsb") != 1 or msg.get("type") not in TYPES or msg.get("type") == "secrets":
-        raise PQSBError("not a PQSB message of version 1")
+    if not isinstance(msg, dict) or msg.get("pqsb") != PROTOCOL or msg.get("type") not in TYPES or msg.get("type") == "secrets":
+        raise PQSBError(f"not a PQSB message of version {PROTOCOL}")
     return msg
 
 
@@ -245,10 +263,11 @@ def lock_response(seed_bytes: bytes, msg: dict) -> dict:
 
 
 def secrets_response(sp: Spend) -> dict:
-    """The scalars, for the host's search. Only after the user confirmed sp on the screen."""
+    """The scalar seed, from which the host draws the scalars for its search (scalars_from_seed). Only after the
+    user confirmed sp on the screen."""
     p = sp.lock.params
     return dict(type="secrets", network=p.network, level=p.level, index=p.index, test=p.test,
-                outpoint=f"{sp.txid}:{sp.vout}", scalars="".join("%064x" % s for s in sp.lock.scalars))
+                outpoint=f"{sp.txid}:{sp.vout}", scalar_seed=sp.lock.scalar_seed.hex())
 
 
 def sign_response(sp: Spend, msg: dict) -> dict:

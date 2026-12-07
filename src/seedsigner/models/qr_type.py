@@ -32,4 +32,6 @@ class QRType:
     ACCOUNT__UR = "account__ur"
     BYTES__UR = "bytes__ur"
 
+    PQSB__TEXT = "pqsb__text"    # a PQSB message as static text ("PQSB:" + base32)
+
     INVALID = "invalid"

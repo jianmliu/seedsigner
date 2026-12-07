@@ -88,6 +88,9 @@ class DecodeQR:
             elif self.qr_type == QRType.BITCOIN_ADDRESS:
                 self.decoder = BitcoinAddressQrDecoder() # Single Segment bitcoin address
 
+            elif self.qr_type == QRType.PQSB__TEXT:
+                self.decoder = PQSBTextQrDecoder() # Single Segment PQSB message
+
             elif self.qr_type == QRType.SIGN_MESSAGE:
                 self.decoder = SignMessageQrDecoder() # Single Segment sign message request
 
@@ -309,18 +312,27 @@ class DecodeQR:
         
         return check
 
+    def _pqsb_raw(self):
+        if self.qr_type == QRType.PQSB__TEXT:
+            return self.decoder.text
+        if self.qr_type == QRType.BYTES__UR:
+            return Bytes.from_cbor(self.decoder.result_message().cbor).data
+        return None
+
+
     @property
     def is_pqsb(self) -> bool:
-        """A PQSB message (JSON with "pqsb": 1) in a UR bytes QR."""
-        if self.qr_type != QRType.BYTES__UR:
+        """A PQSB message: JSON in a UR bytes QR, or "PQSB:" text in a static QR."""
+        raw = self._pqsb_raw()
+        if raw is None:
             return False
         from seedsigner.pqsb.device import is_pqsb
-        return is_pqsb(Bytes.from_cbor(self.decoder.result_message().cbor).data)
+        return is_pqsb(raw)
 
 
     def get_pqsb_message(self) -> dict:
         from seedsigner.pqsb.device import decode
-        return decode(Bytes.from_cbor(self.decoder.result_message().cbor).data)
+        return decode(self._pqsb_raw())
 
 
     @property
@@ -373,6 +385,9 @@ class DecodeQR:
 
             elif re.search("^UR:BYTES/", s, re.IGNORECASE):
                 return QRType.BYTES__UR
+
+            elif s.startswith("PQSB:"):
+                return QRType.PQSB__TEXT
 
             elif DecodeQR.is_base64_psbt(s):
                 return QRType.PSBT__BASE64
@@ -1002,6 +1017,21 @@ class SignMessageQrDecoder(BaseSingleFrameQrDecoder):
 
     def get_qr_data(self) -> dict:
         return dict(derivation_path=self.derivation_path, message=self.message)
+
+
+
+class PQSBTextQrDecoder(BaseSingleFrameQrDecoder):
+    """A single-frame PQSB message: "PQSB:" + base32 (seedsigner.pqsb.device)."""
+    def __init__(self):
+        super().__init__()
+        self.text = None
+
+
+    def add(self, segment, qr_type=QRType.PQSB__TEXT):
+        self.text = segment.strip()
+        self.complete = True
+        self.collected_segments = 1
+        return DecodeQRStatus.COMPLETE
 
 
 

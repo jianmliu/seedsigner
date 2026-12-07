@@ -187,9 +187,13 @@ class PQSBQRDisplayView(_PQSBView):
         raise D.PQSBError(f"unknown response {self.what!r}")
 
     def run(self):
-        from seedsigner.models.encode_qr import UrBytesQrEncoder
-        qr_encoder = UrBytesQrEncoder(data=D.encode(self.payload()),
-                                      qr_density=self.settings.get_value(SettingsConstants.SETTING__QR_DENSITY))
+        from seedsigner.models.encode_qr import GenericStaticQrEncoder, UrBytesQrEncoder
+        data = D.encode(self.payload())
+        if self.what == "secrets":                          # 129 characters of text: one static QR
+            qr_encoder = GenericStaticQrEncoder(data=data.decode())
+        else:
+            qr_encoder = UrBytesQrEncoder(data=data,
+                                          qr_density=self.settings.get_value(SettingsConstants.SETTING__QR_DENSITY))
         self.run_screen(QRDisplayScreen, qr_encoder=qr_encoder)
         # Done: back to the main menu, dropping this flow from the history.
         return Destination(MainMenuView, clear_history=True)

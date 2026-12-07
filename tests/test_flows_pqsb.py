@@ -38,6 +38,11 @@ class TestPQSBFlows(FlowTest):
 
     def capture(self, view: pqsb_views.PQSBQRDisplayView):
         assert "scalar" not in repr(view.__dict__)          # no secret in the view's args (they are logged)
+        if view.what == "secrets":                          # shown as one static QR
+            from seedsigner.models.encode_qr import GenericStaticQrEncoder
+            with __import__("unittest.mock").mock.patch.object(view, "run_screen") as rs:
+                view.run()
+            assert isinstance(rs.call_args.kwargs["qr_encoder"], GenericStaticQrEncoder)
         self.shown = view.payload()
 
     def lock_req(self, **kw):
@@ -75,7 +80,7 @@ class TestPQSBFlows(FlowTest):
             FlowStep(MainMenuView),
         ])
         lock = D.Lock.from_seed(SEED, D.Params("regtest", 64, 7))
-        got = [int(self.shown["scalars"][i:i + 64], 16) for i in range(0, len(self.shown["scalars"]), 64)]
+        got = D.scalars_from_seed(bytes.fromhex(self.shown["scalar_seed"]), 64)
         assert self.shown["type"] == "secrets" and got == lock.scalars
 
     def test_sign_flow_signs_the_shown_outputs(self):
@@ -126,7 +131,7 @@ class TestPQSBFlows(FlowTest):
         self._refused(dict(type="lock", network="regtest", level=64, index=0, pqsb=1))          # a response
         sp = D.check_spend(SEED, self.spend_req())
         self.setup_method()
-        self._refused(D.secrets_response(sp))                                                   # binary, a response
+        self._refused(D.secrets_response(sp))                                                   # a static-text response
 
     def test_no_seed_loaded(self):
         self.controller.storage.seeds.clear()
