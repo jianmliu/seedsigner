@@ -15,7 +15,10 @@ MNEMONIC = ["abandon"] * 11 + ["about"]
 
 
 def qr_parts(msg: dict):
-    """The parts of the UR bytes QR a host shows for msg (enough of the fountain to decode)."""
+    """The QR parts for msg: a host's request as UR bytes (enough of the fountain to decode), a device's response as
+    its one static text QR."""
+    if msg["type"] in D.TEXT_TYPES:
+        return [D.encode(msg).decode()]
     enc = UrBytesQrEncoder(data=D.encode(msg), qr_density=SettingsConstants.DENSITY__HIGH)
     return [enc.next_part() for _ in range(2 * enc.seq_len() + 2)]
 
@@ -37,12 +40,15 @@ class TestPQSBFlows(FlowTest):
         self.shown = {}
 
     def capture(self, view: pqsb_views.PQSBQRDisplayView):
-        assert "scalar" not in repr(view.__dict__)          # no secret in the view's args (they are logged)
-        if view.what == "secrets":                          # shown as one static QR
-            from seedsigner.models.encode_qr import GenericStaticQrEncoder
-            with __import__("unittest.mock").mock.patch.object(view, "run_screen") as rs:
-                view.run()
-            assert isinstance(rs.call_args.kwargs["qr_encoder"], GenericStaticQrEncoder)
+        """Records the response the view shows, and checks it is one static QR and no secret is in the view's args
+        (they are logged)."""
+        from unittest.mock import patch
+        from seedsigner.models.encode_qr import GenericStaticQrEncoder
+        assert "scalar" not in repr(view.__dict__)
+        with patch.object(view, "run_screen") as run_screen:
+            view.run()
+        encoder = run_screen.call_args.kwargs["qr_encoder"]
+        assert isinstance(encoder, GenericStaticQrEncoder) and encoder.seq_len() == 1
         self.shown = view.payload()
 
     def lock_req(self, **kw):
@@ -128,10 +134,10 @@ class TestPQSBFlows(FlowTest):
         self._refused(self.lock_req(network="main"))
 
     def test_not_a_request(self):
-        self._refused(dict(type="lock", network="regtest", level=64, index=0, pqsb=1))          # a response
+        self._refused(D.lock_response(SEED, self.lock_req()))                                   # a response
         sp = D.check_spend(SEED, self.spend_req())
         self.setup_method()
-        self._refused(D.secrets_response(sp))                                                   # a static-text response
+        self._refused(D.secrets_response(sp))                                                   # another response
 
     def test_no_seed_loaded(self):
         self.controller.storage.seeds.clear()

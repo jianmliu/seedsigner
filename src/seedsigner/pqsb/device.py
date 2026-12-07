@@ -11,8 +11,8 @@ Derivation, version 2 (experimental, not a registered BIP 85 application):
 The two branches are independent: the scalar seed gives the lock's scalars, as the scalars themselves would, and
 nothing of the key, the seed or another lock. So a spend's secrets are 32 bytes, one static QR.
 
-Messages are JSON objects with "pqsb": 2 and a "type", carried as UR bytes QR codes, except the secrets response,
-a static QR of text "PQSB:" + base32 (see _encode_secrets):
+The host's requests are JSON objects with "pqsb": 2 and a "type", carried as UR bytes QR codes; the device's
+responses are each one static QR of text, "PQSB:" + base32 (see _encode_text):
     lock-request   {network, level, index, test}                                -> lock
     spend-request  {network, level, index, test, outpoint, amount, outputs}     -> secrets, after the user confirms
     sign-request   spend-request + {version, locktime, sequence}                -> signature, after the user confirms
@@ -141,41 +141,74 @@ class Lock:
 
 
 # ---- messages
-# The secrets response is a static QR of text: "PQSB:" + base32 (no padding) of, big-endian,
-#   version 2 | "S" | network (0 main, 1 test, 2 signet, 3 regtest) | level | test (0/1) | lock index (4)
-#   | outpoint txid (32, as displayed) | vout (4) | scalar seed (32)
-# 77 bytes, 129 characters, all in QR's alphanumeric set: one frame at any density.
-TEXT_PREFIX, BIN_SECRETS = "PQSB:", b"S"
+# The device's responses are each one static QR of text: "PQSB:" + base32 (no padding) of a binary body, all in QR's
+# alphanumeric set, so one frame at any density. Big-endian; every body starts with version 2 | type byte:
+#   "L" lock       network | level | test | lock index (4) | public key (33) | witness program, SHA256(script) (32)
+#                  74 bytes, 124 characters. The address and the fingerprint (the program's first 4 bytes) follow.
+#   "S" secrets    network | level | test | lock index (4) | outpoint txid (32, as displayed) | vout (4)
+#                  | scalar seed (32)                                    77 bytes, 129 characters
+#   "G" signature  outpoint txid (32) | vout (4) | r (32) | s (32)       102 bytes, 169 characters; DER + ALL on decode
+# network: 0 main, 1 test, 2 signet, 3 regtest. The requests stay JSON in UR bytes: the host's screen is large.
+TEXT_PREFIX = "PQSB:"
 BIN_NETWORKS = ("main", "test", "signet", "regtest")
-_SECRETS_LEN = 1 + 1 + 1 + 1 + 1 + 4 + 32 + 4 + 32
+TEXT_TYPES = {"lock": b"L", "secrets": b"S", "signature": b"G"}
+_TEXT_LEN = {b"L": 2 + 7 + 33 + 32, b"S": 2 + 7 + 36 + 32, b"G": 2 + 36 + 64}
 
 
-def _encode_secrets(msg: dict) -> bytes:
+def _lock_params(msg: dict) -> bytes:
+    return bytes([BIN_NETWORKS.index(msg["network"]), msg["level"], 1 if msg.get("test") else 0]) + msg["index"].to_bytes(4, "big")
+
+
+def _outpoint(msg: dict) -> bytes:
     txid, vout = msg["outpoint"].split(":")
-    raw = (bytes([PROTOCOL]) + BIN_SECRETS + bytes([BIN_NETWORKS.index(msg["network"]), msg["level"],
-           1 if msg.get("test") else 0]) + msg["index"].to_bytes(4, "big") + bytes.fromhex(txid)
-           + int(vout).to_bytes(4, "big") + bytes.fromhex(msg["scalar_seed"]))
+    return bytes.fromhex(txid) + int(vout).to_bytes(4, "big")
+
+
+def _encode_text(msg: dict) -> bytes:
+    kind = TEXT_TYPES[msg["type"]]
+    if kind == b"L":
+        program = address_to_scriptpubkey(msg["address"]).data[2:]             # the 32-byte P2WSH program
+        body = _lock_params(msg) + bytes.fromhex(msg["pub"]) + program
+    elif kind == b"S":
+        body = _lock_params(msg) + _outpoint(msg) + bytes.fromhex(msg["scalar_seed"])
+    else:
+        r, s = S.parse_der(bytes.fromhex(msg["sig"])[:-1])
+        body = _outpoint(msg) + r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    raw = bytes([PROTOCOL]) + kind + body
     return (TEXT_PREFIX + base64.b32encode(raw).decode().rstrip("=")).encode()
 
 
-def _decode_secrets(text: str) -> dict:
+def _decode_text(text: str) -> dict:
     body = text[len(TEXT_PREFIX):]
     try:
         raw = base64.b32decode(body + "=" * (-len(body) % 8))
     except (ValueError, base64.binascii.Error):
-        raise PQSBError("not a PQSB secrets message")
-    if len(raw) != _SECRETS_LEN or raw[0] != PROTOCOL or raw[1:2] != BIN_SECRETS or raw[2] >= len(BIN_NETWORKS) or raw[4] > 1:
-        raise PQSBError(f"not a PQSB secrets message of version {PROTOCOL}")
-    msg = dict(pqsb=PROTOCOL, type="secrets", network=BIN_NETWORKS[raw[2]], level=raw[3], test=bool(raw[4]),
-               index=int.from_bytes(raw[5:9], "big"), outpoint=f"{raw[9:41].hex()}:{int.from_bytes(raw[41:45], 'big')}",
-               scalar_seed=raw[45:77].hex())
-    _params(msg)                                               # a known network and level, a valid index
-    return msg
+        raise PQSBError("not a PQSB message")
+    kind = raw[1:2]
+    if len(raw) < 2 or raw[0] != PROTOCOL or kind not in _TEXT_LEN or len(raw) != _TEXT_LEN[kind]:
+        raise PQSBError(f"not a PQSB message of version {PROTOCOL}")
+    if kind in (b"L", b"S"):
+        if raw[2] >= len(BIN_NETWORKS) or raw[4] > 1: raise PQSBError(f"not a PQSB message of version {PROTOCOL}")
+        msg = dict(pqsb=PROTOCOL, network=BIN_NETWORKS[raw[2]], level=raw[3], test=bool(raw[4]),
+                   index=int.from_bytes(raw[5:9], "big"))
+        p = _params(msg)                                       # a known network and level, a valid index
+        if kind == b"L":
+            pub, program = raw[9:42], raw[42:74]
+            try: ec.PublicKey.parse(pub)
+            except Exception: raise PQSBError("not a public key")
+            return dict(msg, type="lock", pub=pub.hex(), fingerprint=program[:4].hex(),
+                        address=Script(b"\x00\x20" + program).address(NETWORKS[p.network]))
+        return dict(msg, type="secrets", outpoint=f"{raw[9:41].hex()}:{int.from_bytes(raw[41:45], 'big')}",
+                    scalar_seed=raw[45:77].hex())
+    r, s = int.from_bytes(raw[38:70], "big"), int.from_bytes(raw[70:102], "big")
+    if not (0 < r < S.N and 0 < s < S.N): raise PQSBError("not a signature")
+    return dict(pqsb=PROTOCOL, type="signature", outpoint=f"{raw[2:34].hex()}:{int.from_bytes(raw[34:38], 'big')}",
+                sig=S.der(r, s).hex())
 
 
 def encode(msg: dict) -> bytes:
-    """JSON, except a secrets message, which is the text of a static QR (see above)."""
-    if msg.get("type") == "secrets": return _encode_secrets(msg)
+    """JSON for the host's requests; the text of one static QR for the device's responses (see above)."""
+    if msg.get("type") in TEXT_TYPES: return _encode_text(msg)
     return json.dumps(dict(msg, pqsb=PROTOCOL), sort_keys=True, separators=(",", ":")).encode()
 
 
@@ -185,12 +218,12 @@ def decode(raw) -> dict:
         try: raw = raw.decode()
         except UnicodeDecodeError: raise PQSBError("not a PQSB message")
     if raw.startswith(TEXT_PREFIX):
-        return _decode_secrets(raw)
+        return _decode_text(raw)
     try:
         msg = json.loads(raw)
     except ValueError:
         raise PQSBError("not a PQSB message")
-    if not isinstance(msg, dict) or msg.get("pqsb") != PROTOCOL or msg.get("type") not in TYPES or msg.get("type") == "secrets":
+    if not isinstance(msg, dict) or msg.get("pqsb") != PROTOCOL or msg.get("type") not in TYPES or msg.get("type") in TEXT_TYPES:
         raise PQSBError(f"not a PQSB message of version {PROTOCOL}")
     return msg
 

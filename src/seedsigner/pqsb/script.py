@@ -183,3 +183,18 @@ def bip143_digest(version: int, txid: str, vout: int, sequence: int, outputs, lo
            + varint(len(script_code)) + script_code + struct.pack("<qI", amount, sequence)
            + sha256d(outputs_bytes(outputs)) + struct.pack("<II", locktime, 1))
     return sha256d(pre)
+
+
+def parse_der(sig: bytes):
+    """(r, s) of a strict DER signature with no type byte, or None."""
+    try:
+        if sig[0] != 0x30 or sig[1] != len(sig) - 2 or sig[2] != 2: return None
+        lr = sig[3]; r = sig[4:4 + lr]
+        if sig[4 + lr] != 2: return None
+        ls = sig[5 + lr]; s = sig[6 + lr:6 + lr + ls]
+        if 6 + lr + ls != len(sig): return None
+        for x in (r, s):
+            if not x or x[0] & 0x80 or (len(x) > 1 and x[0] == 0 and not x[1] & 0x80): return None
+        return int.from_bytes(r, "big"), int.from_bytes(s, "big")
+    except IndexError:
+        return None

@@ -41,13 +41,14 @@ the scalars and the key from one stream, so it had to send all N scalars, about 
 
 ## Messages
 
-UR `bytes` animated QR codes (`UrBytesQrEncoder`, `DecodeQR.is_pqsb`) carry the messages. Each is a JSON object with
-`"pqsb": 2` and a `type`, except `secrets`, which is one static QR of text (below):
+The host's **requests** are JSON objects with `"pqsb": 2` and a `type`, as UR `bytes` animated QR codes
+(`UrBytesQrEncoder`). The host's screen is large, so a few frames are easy to scan. The device's **responses** are
+each one static QR of text (below): its screen is 240×240, the hard direction for a camera.
 
-| Request (host → device) | Fields | Response (device → host) |
+| Request (host → device) | Fields | Response (device → host), one static QR |
 |---|---|---|
 | `lock-request` | network, level, index, test | `lock`: address, pub, fingerprint (first 8 hex digits of SHA256(script)) |
-| `spend-request` | network, level, index, test, outpoint, amount, outputs `[[sats, address], …]` | `secrets` (static text QR): the lock's scalar seed, after the user approves |
+| `spend-request` | network, level, index, test, outpoint, amount, outputs `[[sats, address], …]` | `secrets`: the lock's scalar seed, after the user approves |
 | `sign-request` | `spend-request` fields + version, locktime, sequence | `signature`: DER + SIGHASH_ALL over the BIP 143 digest of the last check, after the user approves again |
 
 The device refuses:
@@ -58,20 +59,32 @@ The device refuses:
 
 A wrong `amount` only yields an invalid signature, since BIP 143 signs it.
 
-**The secrets message** is one static QR of text: `PQSB:` + base32 (unpadded) of 77 bytes, big-endian:
+**The responses as text.** Each is `PQSB:` + unpadded base32 of a binary body, big-endian, all in QR's alphanumeric set:
 
 ```
-version 2 | "S" | network (0 main, 1 test, 2 signet, 3 regtest) | level | test (0/1)
-          | lock index (4) | outpoint txid (32, as displayed) | vout (4) | scalar seed (32)
+version 2 | "L" | network | level | test | lock index (4) | public key (33) | P2WSH program, SHA256(script) (32)
+version 2 | "S" | network | level | test | lock index (4) | outpoint txid (32, as displayed) | vout (4) | scalar seed (32)
+version 2 | "G" | outpoint txid (32) | vout (4) | r (32) | s (32)
+network: 0 main, 1 test, 2 signet, 3 regtest
 ```
 
-The text is 129 characters, all in QR's alphanumeric set, so it fits one frame at any density.
+| Response | Characters | Before (UR parts at the default medium density) |
+|---|---|---|
+| lock | 124 | 9 |
+| secrets | 129 | 87 (79 scalars as JSON) |
+| signature | 169 | 9 |
 
-* Before: 79 scalars as JSON (5.2 kB, 87 UR parts at the default medium density), then in binary (2.6 kB, 22 parts at
-  high density).
-* `DecodeQR` reads it as `QRType.PQSB__TEXT`.
-* The decoder refuses a wrong length, version, type, network, level or test flag, text that is not base32, and secrets
-  sent as JSON.
+Each fits one frame at any density. On decode, `decode()` rebuilds the same dict as the JSON form:
+
+* the lock's address comes from the program and the network, and its fingerprint from the program's first 4 bytes;
+* the signature is re-encoded as strict DER + SIGHASH_ALL.
+
+`DecodeQR` reads these as `QRType.PQSB__TEXT`. The decoder refuses:
+
+* a wrong length, version or type;
+* an unknown network or level, or a test flag other than 0 or 1;
+* a public key off the curve, and r or s outside 1 … q − 1;
+* text that is not base32, and responses sent as JSON.
 
 ## Views
 
@@ -94,7 +107,7 @@ arguments are logged and kept in the back stack, and the secrets must be in neit
 | `src/seedsigner/pqsb/device.py` | derivation, messages and their checks, responses |
 | `src/seedsigner/views/pqsb_views.py` | the views |
 | `models/decode_qr.py`, `models/qr_type.py`, `models/encode_qr.py`, `views/scan_views.py` | `is_pqsb`/`get_pqsb_message`, `QRType.PQSB__TEXT` and its decoder, `UrBytesQrEncoder`, the scan route (+60 lines) |
-| `tests/test_pqsb.py`, `tests/test_flows_pqsb.py` | 25 unit tests, 9 flow tests |
+| `tests/test_pqsb.py`, `tests/test_flows_pqsb.py` | 26 unit tests, 9 flow tests |
 | `tests/screenshot_generator/generator.py` | a "PQSB Views" section |
 
 `tests/test_pqsb.py` also checks this code against `qsb2`, the PQSB repository's implementation, when that repository
@@ -114,8 +127,8 @@ and mines on regtest. See that folder's README.
 ## Limits
 
 * No real-device run yet (no Pi Zero here).
-* At the default medium density the other device responses still animate: `lock` (255 B) and `signature` (260 B) take 9
-  UR parts each, and requests 3 to 11. As static text, `lock` and `signature` would also fit one frame.
+* The host's requests still animate, 3 to 11 UR parts at the default medium density; they are shown on the host's
+  large screen.
 * Stateless signing means the screen is the only guard. The device signs whatever outputs the user approves at the
   sign step, so the user has to check the address there.
 * SegWit PQSB only; Legacy PQSB (bare script, legacy digest, ~11 kB of secrets) is not done.

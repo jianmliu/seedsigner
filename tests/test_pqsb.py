@@ -147,50 +147,66 @@ class TestMessages:
         assert D.scalars_from_seed(bytes.fromhex(r["scalar_seed"]), 64) == sp.lock.scalars
         assert r["outpoint"] == f"{TXID}:1"
 
-    @pytest.mark.parametrize("level,test", [(64, False), (95, False), (64, True)])
-    def test_secrets_text(self, level, test):
-        sp = D.check_spend(SEED, spend_req(level=level, test=test, index=123456, outpoint=f"{'cd' * 32}:65535"))
-        r = D.secrets_response(sp)
-        raw = D.encode(r)
-        assert raw.startswith(b"PQSB:") and len(raw) == 129                 # whatever the level: one static QR
-        assert set(raw[5:]) <= set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")       # QR alphanumeric mode
-        assert D.decode(raw) == dict(r, pqsb=2) == D.decode(raw.decode()) and D.is_pqsb(raw)
+    @staticmethod
+    def responses(level=64, test=False, network="regtest"):
+        """The three responses the device shows, for one lock."""
+        addr = regtest_addr() if network == "regtest" else "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+        req = spend_req(network=network, level=level, test=test, index=123456, outpoint=f"{'cd' * 32}:65535",
+                        outputs=[[98_000, addr]], type="sign-request", version=2, locktime=500_000_000,
+                        sequence=0x80000001)
+        sp = D.check_spend(SEED, req)
+        lock = D.lock_response(SEED, dict(type="lock-request", network=network, level=level, index=123456, test=test))
+        return [lock, D.secrets_response(sp), D.sign_response(sp, req)]
 
-    def test_secrets_text_rejects(self):
+    @pytest.mark.parametrize("level,test,network", [(64, False, "regtest"), (95, False, "regtest"),
+                                                    (64, True, "regtest"), (80, False, "main")])
+    def test_responses_as_text(self, level, test, network):
+        for r, length in zip(self.responses(level, test, network), (124, 129, 169)):
+            raw = D.encode(r)
+            assert raw.startswith(b"PQSB:") and len(raw) == length, r["type"]       # whatever the level
+            assert set(raw[5:]) <= set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")          # QR alphanumeric mode
+            assert D.decode(raw) == dict(r, pqsb=2) == D.decode(raw.decode()) and D.is_pqsb(raw)
+
+    def test_text_rejects(self):
         import base64
-        good = D.encode(D.secrets_response(D.check_spend(SEED, spend_req())))
-        raw = base64.b32decode(good[5:] + b"=" * (-len(good[5:]) % 8))        # 77 bytes
+        lock, secrets, sig = (base64.b32decode(D.encode(r)[5:] + b"=" * (-len(D.encode(r)[5:]) % 8)) for r in self.responses())
         enc = lambda b: b"PQSB:" + base64.b32encode(b).rstrip(b"=")
-        assert D.decode(enc(raw))["type"] == "secrets"
+        for raw in (lock, secrets, sig):
+            assert D.decode(enc(raw))["pqsb"] == 2
         bad = {
-            "one byte short": enc(raw[:-1]),
-            "one byte over": enc(raw + b"\x00"),
-            "version 1": enc(b"\x01" + raw[1:]),
-            "another type": enc(raw[:1] + b"X" + raw[2:]),
-            "unknown network": enc(raw[:2] + b"\x09" + raw[3:]),
-            "unknown level 65": enc(raw[:3] + b"\x41" + raw[4:]),
-            "test flag 2": enc(raw[:4] + b"\x02" + raw[5:]),
+            "one byte short": enc(secrets[:-1]),
+            "one byte over": enc(lock + b"\x00"),
+            "version 1": enc(b"\x01" + secrets[1:]),
+            "unknown type": enc(secrets[:1] + b"X" + secrets[2:]),
+            "a lock read as secrets (length)": enc(lock[:1] + b"S" + lock[2:]),
+            "unknown network": enc(secrets[:2] + b"\x09" + secrets[3:]),
+            "unknown level 65": enc(lock[:3] + b"\x41" + lock[4:]),
+            "test flag 2": enc(secrets[:4] + b"\x02" + secrets[5:]),
+            "a key that is not on the curve": enc(lock[:9] + b"\x05" + lock[10:]),
+            "r = 0": enc(sig[:38] + bytes(32) + sig[70:]),
+            "s = q": enc(sig[:70] + S.N.to_bytes(32, "big")),
             "not base32": b"PQSB:0189!!",
             "prefix only": b"PQSB:",
         }
         for why, b in bad.items():
             with pytest.raises(D.PQSBError):
                 D.decode(b)
-        with pytest.raises(D.PQSBError):                                   # secrets in JSON are not accepted
-            D.decode(D.json.dumps(dict(D.secrets_response(D.check_spend(SEED, spend_req())), pqsb=2)).encode())
+        for r in self.responses():                                          # responses in JSON are not accepted
+            with pytest.raises(D.PQSBError):
+                D.decode(D.json.dumps(dict(r, pqsb=2)).encode())
 
-    def test_secrets_qr_reads_back(self):
-        """The static QR the device shows, rendered and read by zbar, then by SeedSigner's own decoder."""
+    def test_responses_qr_read_back(self):
+        """Each static QR the device shows, rendered and read by zbar, then by SeedSigner's own decoder."""
         from pyzbar import pyzbar
         from seedsigner.models.decode_qr import DecodeQR
         from seedsigner.models.encode_qr import GenericStaticQrEncoder
-        r = D.secrets_response(D.check_spend(SEED, spend_req()))
-        enc = GenericStaticQrEncoder(data=D.encode(r).decode())
-        assert enc.seq_len() == 1
-        data = pyzbar.decode(enc.part_to_image(enc.next_part(), 240, 240))[0].data
-        dec = DecodeQR()
-        dec.add_data(data)
-        assert dec.is_complete and dec.is_pqsb and dec.get_pqsb_message() == dict(r, pqsb=2)
+        for r in self.responses():
+            enc = GenericStaticQrEncoder(data=D.encode(r).decode())
+            assert enc.seq_len() == 1
+            data = pyzbar.decode(enc.part_to_image(enc.next_part(), 240, 240))[0].data
+            dec = DecodeQR()
+            dec.add_data(data)
+            assert dec.is_complete and dec.is_pqsb and dec.get_pqsb_message() == dict(r, pqsb=2)
 
     def test_signature_binds_outputs(self):
         req = spend_req(type="sign-request", version=2, locktime=500_000_000, sequence=0x80000001)
