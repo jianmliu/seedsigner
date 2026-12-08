@@ -11,6 +11,23 @@ limit, so nothing can be added to it. Here that key belongs to the device, and t
 * **Quantum attacker:** stopped by the PQSB puzzle. A forger's chance per try is under the level's bound.
 * **Compromised host:** stopped by the device's signature, given only for outputs the user approves on the screen.
 
+**If secp256k1 itself is weakened.** The second guarantee rests on secp256k1: the host gets the device's public key in
+the lock response, so anyone who can solve secp256k1 discrete logarithms, by quantum or classical means, can forge
+the device's signature. Bitcoin Core developers have proposed a cryptography upgrade in response to a claimed, not
+yet confirmed, break of secp256k1 ([announcement](https://x.com/fanquake/status/2130074012592099826),
+[design](https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338), 2026-12-07; it does not say
+whether the break is classical or quantum). Were it real and classical:
+
+* a compromised host could no longer be stopped by the screen alone. Until the user confirms a spend it still lacks
+  the secrets and faces the PQSB bound like anyone else; once the secrets leave the device for a spend, it can search
+  a redirect and sign it itself;
+* the PQSB puzzle is unaffected: PQSB does not assume elliptic-curve discrete logarithms are hard (the PQSB
+  repository's `docs/security.md`), so a stranger who sees the spend still faces the level's bound;
+* the derivation (version 3) has no elliptic-curve key on its path, so no exported public key leads to the secrets.
+
+So against a host compromise plus a weakened secp256k1 this device adds nothing beyond PQSB itself. The proposed
+upgrade's own signatures (SHRINCS, hash-based) would be the lasting answer; PQSB is a stopgap under today's rules.
+
 The spend needs a search, and the search needs the lock's secrets. So the device releases them for a spend the user
 approved. The spend itself opens only 8 or 9 of the scalars (plus 4 or 6 markers), but the released seed gives all 79
 or 88. So once the user confirms the release, that lock is left with only its ordinary signature, whether or not the
